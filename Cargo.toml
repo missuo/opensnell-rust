@@ -16,20 +16,46 @@ default = ["aws-lc"]
 # ring builds without a C toolchain beyond cc. If both are enabled, aws-lc wins.
 aws-lc = ["dep:aws-lc-rs"]
 ring = ["dep:ring"]
+# CVE-2026-114015 reproduction lab: malformed-leaf TLS interception and the
+# token-protected live capture dashboard.
+mitm = [
+  "dep:axum",
+  "dep:base64",
+  "dep:flate2",
+  "dep:futures-util",
+  "dep:rcgen",
+  "dep:rustls",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:tokio-rustls",
+  "dep:tokio-stream",
+  "dep:webpki-roots",
+]
 
 [dependencies]
 argon2 = { version = "0.6", default-features = false }
 aws-lc-rs = { version = "1.19", optional = true, default-features = false, features = ["aws-lc-sys"] }
+axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = { version = "0.22", optional = true }
 blake2 = { version = "0.11", default-features = false }
 bytes = "1.12"
+flate2 = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 getrandom = "0.4"
 rand = "0.10"
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["crypto", "ring"] }
 ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", optional = true, features = ["derive"] }
+serde_json = { version = "1", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 tokio = { version = "1.54", features = ["io-util", "net", "rt", "time", "macros", "sync"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+tokio-stream = { version = "0.1", optional = true, features = ["sync"] }
 tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_tokio"] }
@@ -40,6 +66,10 @@ tokio = { version = "1.54", features = ["full"] }
 [[bench]]
 name = "throughput"
 harness = false
+
+[[example]]
+name = "mitm-probe"
+required-features = ["mitm"]
 
 [profile.release]
 codegen-units = 1

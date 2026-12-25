@@ -103,6 +103,40 @@ opensnell-client --server 203.0.113.1:6160 --psk <psk> --version v6 --listen 127
 
 `opensnell-client` is a local SOCKS5 proxy (CONNECT and UDP ASSOCIATE). Both take `--help`. They are the crate's examples: `cargo run --release --example server -- --help`.
 
+## CVE-2026-114015 reproduction lab
+
+The optional `mitm` feature adds a malformed-leaf TLS interception outbound
+(for the fail-open certificate bridge in CVE-2026-114015) and a live capture
+dashboard protected by an access token. Use it only on servers and devices you
+own, for controlled experiments.
+
+```sh
+cargo build --release --features mitm --example server --example client --example mitm-probe
+
+# Server: intercept TCP/443 and serve the dashboard on 127.0.0.1:8787
+./target/release/examples/server --listen 0.0.0.0:6160 --psk <psk> --version v6 \
+  --mitm --dashboard 127.0.0.1:8787 --access-token <token>
+
+# Local SOCKS5 proxy
+./target/release/examples/client --server <server>:6160 --psk <psk> --version v6 \
+  --listen 127.0.0.1:1080
+```
+
+Open `http://127.0.0.1:8787/?token=<token>` (or enter the token on the lock
+screen) to watch requests, response headers, bodies, and auto-bypassed
+connections in real time. `--mitm-ports` changes the intercepted ports and
+`OPENSNELL_MITM_TOKEN` can provide the token instead of `--access-token`; if no
+token is given the server prints a random one.
+
+On an unpatched Apple device, point the proxy at the Snell client and browse
+normally. Clients that reject the forged chain (curl, patched Apple devices,
+pinned apps) are marked and passed through as raw TCP on subsequent
+connections. `mitm-probe` simulates a vulnerable client from the command line:
+
+```sh
+./target/release/examples/mitm-probe --proxy 127.0.0.1:1080 --url https://example.com/
+```
+
 ## Tests
 
 ```sh

@@ -44,6 +44,8 @@ mod codec;
 mod crypto;
 mod error;
 mod key;
+#[cfg(feature = "mitm")]
+pub mod mitm;
 pub mod obfs;
 mod pool;
 mod protocol;
