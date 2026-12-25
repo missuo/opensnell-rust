@@ -80,9 +80,15 @@ pub(crate) async fn handle(
         }
     };
 
+    tracing::debug!(
+        target = %target,
+        client_hello_len = client_hello.len(),
+        "mitm: received TLS ClientHello"
+    );
     let (config, chain_len) = match ctx.cert.server_config(&host, port).await {
         Ok(v) => v,
         Err(e) => {
+            tracing::debug!(target = %target, error = %e, "mitm: upstream chain fetch failed");
             ctx.store.record(CaptureEntry::bypass(
                 client,
                 user,
@@ -101,8 +107,17 @@ pub(crate) async fn handle(
     let prefixed = PrefixStream::new(client_hello.clone(), tracked);
     let accept = TlsAcceptor::from(config).accept(prefixed).into_fallible();
     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept).await {
-        Ok(Ok(tls)) => serve_http(tls, ctx, info, host, port, target, chain_len).await,
+        Ok(Ok(tls)) => {
+            tracing::debug!(target = %target, chain_len, "mitm: TLS handshake completed");
+            serve_http(tls, ctx, info, host, port, target, chain_len).await
+        }
         Ok(Err((err, prefixed))) => {
+            tracing::debug!(
+                target = %target,
+                error = %err,
+                wrote = wrote.load(Ordering::SeqCst),
+                "mitm: TLS handshake failed"
+            );
             if !wrote.load(Ordering::SeqCst) {
                 let io_back = prefixed.into_inner().inner;
                 ctx.store.record(CaptureEntry::bypass(
@@ -127,11 +142,13 @@ pub(crate) async fn handle(
             Ok(())
         }
         Err(_) => {
+            tracing::debug!(target = %target, "mitm: TLS handshake timed out");
+            ctx.mark_bypass(&target);
             ctx.store.record(CaptureEntry::bypass(
                 client,
                 user,
-                target,
-                "TLS handshake timed out",
+                target.clone(),
+                format!("TLS handshake timed out; marked {target} for raw passthrough"),
             ));
             Ok(())
         }
@@ -161,23 +178,74 @@ enum FirstBytes {
 
 async fn read_client_hello(io: &mut DuplexStream, timeout: Duration) -> io::Result<FirstBytes> {
     tokio::time::timeout(timeout, async {
-        let mut header = [0u8; 5];
-        io.read_exact(&mut header).await?;
-        if header[0] != 0x16 || header[1] != 0x03 {
-            return Ok(FirstBytes::Other(header.to_vec()));
+        let mut out = Vec::new();
+        let mut handshake_len: Option<usize> = None;
+        loop {
+            let mut header = [0u8; 5];
+            io.read_exact(&mut header).await?;
+            if header[0] != 0x16 || header[1] != 0x03 {
+                if out.is_empty() {
+                    return Ok(FirstBytes::Other(header.to_vec()));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-handshake record inside ClientHello",
+                ));
+            }
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            if len == 0 || len > 32 * 1024 {
+                if out.is_empty() {
+                    return Ok(FirstBytes::Other(header.to_vec()));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized TLS handshake record",
+                ));
+            }
+            out.extend_from_slice(&header);
+            let start = out.len();
+            out.resize(start + len, 0);
+            io.read_exact(&mut out[start..]).await?;
+            if handshake_len.is_none() {
+                if out.len() < 9 || out[5] != 0x01 {
+                    return Ok(FirstBytes::Other(out));
+                }
+                let hs_len =
+                    (usize::from(out[6]) << 16) | (usize::from(out[7]) << 8) | usize::from(out[8]);
+                handshake_len = Some(4 + hs_len);
+            }
+            // Record payloads start after each 5-byte record header; count
+            // handshake bytes across records (assume one ClientHello record in
+            // practice, but handle fragmentation too).
+            let handshake_bytes = handshake_bytes_in(&out);
+            if handshake_bytes >= handshake_len.unwrap_or(usize::MAX) {
+                return Ok(FirstBytes::Tls(out));
+            }
+            if out.len() > 64 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS ClientHello too large",
+                ));
+            }
         }
-        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if len == 0 || len > 32 * 1024 {
-            return Ok(FirstBytes::Other(header.to_vec()));
-        }
-        let mut rec = Vec::with_capacity(5 + len);
-        rec.extend_from_slice(&header);
-        rec.resize(5 + len, 0);
-        io.read_exact(&mut rec[5..]).await?;
-        Ok(FirstBytes::Tls(rec))
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "waiting for TLS ClientHello"))?
+}
+
+fn handshake_bytes_in(records: &[u8]) -> usize {
+    let mut pos = 0;
+    let mut total = 0;
+    while pos + 5 <= records.len() {
+        let len = u16::from_be_bytes([records[pos + 3], records[pos + 4]]) as usize;
+        pos += 5;
+        if pos + len > records.len() {
+            break;
+        }
+        total += len;
+        pos += len;
+    }
+    total
 }
 
 struct TrackingStream<S> {
